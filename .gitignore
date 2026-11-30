@@ -1,0 +1,5 @@
+.venv/
+.token
+.slots.json
+.shown_url
+__pycache__/
