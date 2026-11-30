@@ -1,8 +1,29 @@
 #!/bin/bash
-# 初回だけ実行: 依存を入れて ~/Applications/Gemini Bridge.app を作る（Tailscale のインストールで Mac のパスワードを聞かれる）
+# 初回だけ実行: 依存を入れて起動用のアプリを作る（macOS: ~/Applications/Gemini Bridge.app、Linux: アプリ一覧に Gemini Bridge）
+# Tailscale のインストール等でパスワードを聞かれる。Windows は setup.ps1
 set -e
 cd "$(dirname "$0")"
 DIR="$PWD"
+if [ "$(uname)" = Linux ]; then
+  python3 -c 'import sys, tkinter, venv; assert sys.version_info >= (3, 10)' 2>/dev/null || {
+    echo "Python 3.10 以上と tkinter / venv が必要です（例: sudo apt install python3-tk python3-venv）"; exit 1; }
+  command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale set --operator="$USER"  # Funnel を sudo なしで動かせるようにする
+  [ -d .venv ] || python3 -m venv .venv
+  .venv/bin/pip install -q mcp
+  mkdir -p ~/.local/share/applications
+  cat > ~/.local/share/applications/gemini-bridge.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Gemini Bridge
+Exec="$DIR/.venv/bin/python" "$DIR/gui.py"
+Terminal=false
+Categories=Development;
+EOF
+  echo "作成しました: アプリ一覧の Gemini Bridge"
+  echo "次に sudo tailscale up で Tailscale にログインしてから、Gemini Bridge を起動してください。"
+  exit
+fi
 command -v brew >/dev/null || { echo "Homebrew が必要です: https://brew.sh"; exit 1; }
 [ -d /Applications/Tailscale.app ] || brew install --cask tailscale-app
 # .app 化に Python.app を含む Python、MCP SDK に 3.10 以上が要るため Homebrew の Python を使う

@@ -1,25 +1,16 @@
 #!/usr/bin/env python3
-"""Gemini Bridge: Gemini を表示する内蔵ブラウザ（macOS 標準のウィンドウタブ。タブごとに作業フォルダ）
-+ MCP サーバーと Tailscale Funnel（固定 URL）の起動・停止。最後のタブを閉じると終了。
-タブ n の URL は https://<host>/<token>/<n>/mcp（タブ 1 は従来の /<token>/mcp）で、Gemini には別々の連携アプリとして登録する。
+"""Gemini Bridge（macOS 版）: Gemini を表示する内蔵ブラウザ（macOS 標準のウィンドウタブ。タブごとに作業フォルダ）。
+サーバーと Funnel の管理は core.py。最後のタブを閉じると終了。
 内蔵ブラウザは人が操作するただの表示窓で、ページへのスクリプト注入や自動操作はしない（規約順守のため）。"""
-import json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time, webbrowser
+import pathlib, signal, subprocess, time
 
 import AppKit, WebKit, objc
 from AppKit import NSApp, NSButton, NSMakeRect, NSTextField
 
-from server import SLOTS, token
+from core import GEMINI, Core
 
-HERE = pathlib.Path(__file__).resolve().parent
-LAST = HERE / ".last_folder"  # 旧形式（タブ 1 つだけ）。起動時に .slots.json へ移す
-SHOWN = HERE / ".shown_url"  # 登録案内を出し済みの URL（1 行 1 つ）
-PORT = os.environ.get("PORT", "8765")
-GEMINI = "https://gemini.google.com/"
-# /usr/local/bin/tailscale は本体を呼ぶ sh ラッパーで、terminate しても本体の funnel が残るため本体を直接使う
-APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-TAILSCALE = APP_CLI if os.path.exists(APP_CLI) else (shutil.which("tailscale") or APP_CLI)
-GREEN, ORANGE, RED, GRAY = (AppKit.NSColor.systemGreenColor(), AppKit.NSColor.systemOrangeColor(),
-                            AppKit.NSColor.systemRedColor(), AppKit.NSColor.tertiaryLabelColor())
+COLORS = {"idle": AppKit.NSColor.tertiaryLabelColor(), "busy": AppKit.NSColor.systemOrangeColor(),
+          "ok": AppKit.NSColor.systemGreenColor(), "error": AppKit.NSColor.systemRedColor()}
 TOOLBAR = ["status", AppKit.NSToolbarFlexibleSpaceItemIdentifier, "folder", "copy", "restart"]
 
 
@@ -42,19 +33,12 @@ def gemini():
     return AppKit.NSURLRequest.requestWithURL_(AppKit.NSURL.URLWithString_(GEMINI))
 
 
-def load_slots():
-    if not SLOTS.exists() and LAST.exists():
-        SLOTS.write_text(json.dumps({"1": LAST.read_text().strip()}, ensure_ascii=False))
-        LAST.unlink()
-    return json.loads(SLOTS.read_text()) if SLOTS.exists() else {}
-
-
 class Tab(AppKit.NSObject):
     """1 タブ = 1 ウィンドウ。Gemini の画面と、タブ番号（= 専用 URL）に結びつく作業フォルダを持つ。"""
 
     @objc.python_method
     def setup(self, bridge, slot):
-        self.bridge, self.slot, self.hold = bridge, slot, 0.0
+        self.bridge, self.core, self.slot, self.hold = bridge, bridge.core, slot, 0.0
         w = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, 1100, 820),
             AppKit.NSWindowStyleMaskTitled | AppKit.NSWindowStyleMaskClosable
@@ -98,12 +82,7 @@ class Tab(AppKit.NSObject):
 
     @objc.python_method
     def folder(self):
-        return self.bridge.slots.get(self.slot)
-
-    @objc.python_method
-    def url(self):
-        base = self.bridge.base
-        return base and (f"{base}/{token()}/mcp" if self.slot == "1" else f"{base}/{token()}/{self.slot}/mcp")
+        return self.core.slots.get(self.slot)
 
     @objc.python_method
     def refresh(self):
@@ -114,31 +93,29 @@ class Tab(AppKit.NSObject):
         self.folder_btn.setToolTip_(f"作業フォルダ: {folder}（クリックで変更）" if folder else "Gemini に触らせるフォルダを選ぶ")
 
     @objc.python_method
-    def set_status(self, text, color):
+    def set_status(self, text, level):
         self.status.setStringValue_(text)
         self.status.setToolTip_(text)
-        self.dot.setContentTintColor_(color)
+        self.dot.setContentTintColor_(COLORS[level])
 
     @objc.python_method
-    def show(self, text, color, public):
+    def show(self, text, level):
         if time.time() < self.hold:  # コピー完了などの案内を残す
             return
         if not self.folder():
-            return self.set_status("作業フォルダを選んでください", GRAY)
-        if public:
-            url = self.url()
+            return self.set_status("作業フォルダを選んでください", "idle")
+        if level == "ok":
+            url = self.core.url(self.slot)
             self.copy_btn.setToolTip_(f"タブ {self.slot} 用の URL をコピー\n{url}")
-            shown = set(SHOWN.read_text().split()) if SHOWN.exists() else set()
-            if url not in shown:  # このタブの URL を初めて公開した時だけ登録を案内
-                SHOWN.write_text("\n".join(sorted(shown | {url})))
+            if self.core.first_time(url):  # このタブの URL を初めて公開した時だけ登録を案内
                 self.copyURL_(None)
                 self.web.loadRequest_(gemini())
                 self.set_status("URL をコピーしました → Gemini の 設定 → アプリ連携 → 連携サービス →"
-                                f"「＋ カスタム」に貼り付け（名前の例: Local Pc {self.slot}）", GREEN)
+                                f"「＋ カスタム」に貼り付け（名前の例: Local Pc {self.slot}）", "ok")
                 self.hold = time.time() + 60
                 return
-            text = f"公開中 — タブ {self.slot} の URL で登録した連携アプリを Gemini の Task モードで使えます"
-        self.set_status(text, color)
+            text = f"公開中 — タブ {self.slot} の URL で登録した連携アプリを Gemini の Task モードで @ 指定"
+        self.set_status(text, level)
 
     def toolbarDefaultItemIdentifiers_(self, _):
         return TOOLBAR
@@ -161,9 +138,9 @@ class Tab(AppKit.NSObject):
         handler(panel.URLs() if panel.runModal() == AppKit.NSModalResponseOK else None)
 
     def copyURL_(self, _):
-        if url := self.url():
+        if url := self.core.url(self.slot):
             subprocess.run(["pbcopy"], input=url.encode())
-            self.set_status(f"タブ {self.slot} の URL をコピーしました", GREEN)
+            self.set_status(f"タブ {self.slot} の URL をコピーしました", "ok")
             self.hold = time.time() + 2
 
     def change_(self, _):
@@ -172,8 +149,8 @@ class Tab(AppKit.NSObject):
         panel.setCanChooseFiles_(False)
         panel.setMessage_(f"タブ {self.slot} で Gemini に触らせるフォルダ")
         if panel.runModal() == AppKit.NSModalResponseOK:
-            self.bridge.slots[self.slot] = panel.URL().path()
-            self.bridge.save()  # サーバーは呼び出しごとに読むので再起動は不要
+            self.core.slots[self.slot] = panel.URL().path()
+            self.core.save()  # サーバーは呼び出しごとに読むので再起動は不要
             self.hold = 0.0
             self.refresh()
 
@@ -182,18 +159,16 @@ class Tab(AppKit.NSObject):
 
 
 class Bridge(AppKit.NSObject):
-    """全タブ共通の MCP サーバーと Funnel を管理する（アプリのデリゲート）。"""
+    """アプリのデリゲート。タブ（ウィンドウ）を管理し、1 秒ごとに共通の状態を各タブへ配る。"""
 
     @objc.python_method
     def setup(self):
-        self.procs, self.base, self.last, self.opened, self.gen, self.tabs = [], None, "", set(), 0, []
-        self.state = ("", GRAY, False)
-        self.slots = load_slots()
-        for slot in sorted(self.slots, key=int) or ["1"]:
+        self.core, self.tabs = Core(), []
+        for slot in sorted(self.core.slots, key=int) or ["1"]:
             self.open_tab(slot)
         self.tabs[0].window.makeKeyAndOrderFront_(None)
         AppKit.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(1.0, self, "tick:", None, True)
-        self.start()
+        self.core.start()
 
     @objc.python_method
     def open_tab(self, slot):
@@ -212,110 +187,28 @@ class Bridge(AppKit.NSObject):
             tab.performSelector_withObject_afterDelay_("change:", None, 0.5)
 
     def newWindowForTab_(self, _):  # タブバーの「＋」と ⌘T
-        used = set(self.slots) | {t.slot for t in self.tabs}
-        n = 1
-        while str(n) in used:
-            n += 1
-        self.open_tab(str(n))
+        self.open_tab(self.core.free_slot({t.slot for t in self.tabs}))
 
     @objc.python_method
     def close_tab(self, tab):
         self.tabs.remove(tab)
         if self.tabs:  # 最後のタブ（= アプリ終了）は次回起動で復元するため残す
-            self.slots.pop(tab.slot, None)
-            self.save()
-
-    @objc.python_method
-    def save(self):
-        SLOTS.write_text(json.dumps(self.slots, ensure_ascii=False, indent=1))
-
-    @objc.python_method
-    def start(self):
-        self.stop()
-        self.last = ""
-        self.procs.append(subprocess.Popen([sys.executable, str(HERE / "server.py")], env={**os.environ, "PORT": PORT},
-                                           cwd=HERE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        if not os.path.exists(TAILSCALE):
-            self.stop()
-            self.state = ("Tailscale が見つかりません。setup.sh を実行してください", RED, False)
-            return
-        self.state = ("Tailscale を起動中…", ORANGE, False)
-        threading.Thread(target=self.watch, args=(self.gen,), daemon=True).start()
-
-    @objc.python_method
-    def watch(self, gen):  # 別スレッド: UI は触らず値だけ置き、tick が反映する。gen が変わったら（停止・再起動）手を引く
-        subprocess.run(["open", "-g", "-a", "Tailscale"])  # 起動済みなら何もしない
-        tried_up = False
-        while gen == self.gen:
-            r = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, text=True)
-            try:
-                state = json.loads(r.stdout)["BackendState"]
-            except (ValueError, KeyError):
-                state = None  # デーモン起動前
-            if state == "Running":
-                break
-            if state == "Stopped" and not tried_up:  # ログイン済みだが切断中なら接続する
-                tried_up = True
-                try:
-                    subprocess.run([TAILSCALE, "up"], capture_output=True, timeout=30)
-                except subprocess.TimeoutExpired:
-                    pass
-            self.last = {"NeedsLogin": "Tailscale にログインしてください（メニューバーの Tailscale から。ログイン後に自動で続行します）",
-                         "Stopped": "Tailscale を接続中…"}.get(state, "Tailscale の起動を待っています…")
-            time.sleep(2)
-        if gen != self.gen:
-            return
-        # 前回の異常終了で残った同じポートの Funnel が 443 を握っていると起動できない
-        subprocess.run(["pkill", "-f", f"[Tt]ailscale funnel {PORT}$"])
-        funnel = subprocess.Popen([TAILSCALE, "funnel", PORT], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.procs.append(funnel)
-        if gen != self.gen:  # append 直前に停止された場合の取り残し防止
-            funnel.terminate()
-            return
-        self.last = "Funnel を起動中…"
-        for line in funnel.stdout:
-            if m := re.search(r"https://login\.tailscale\.com/\S+", line):
-                if m[0] not in self.opened:  # Funnel 有効化などの承認ページ
-                    self.opened.add(m[0])
-                    webbrowser.open(m[0])
-                self.last = "ブラウザで Tailscale の承認をしてください（承認後に自動で続行します）"
-            elif m := re.search(r"https://[\w-]+(\.[\w-]+)*\.ts\.net", line):
-                self.base = m[0]
-            elif line.strip() and not self.base:
-                self.last = line.strip()[-200:]
+            self.core.slots.pop(tab.slot, None)
+            self.core.save()
 
     def tick_(self, _):
-        if any(p.poll() is not None for p in self.procs):
-            self.stop()
-            self.state = (f"停止しました: {self.last or '原因不明'}（↻ で再試行）", RED, False)
-        elif self.base:
-            self.state = ("", GREEN, True)
-        elif self.procs and self.last:
-            self.state = (self.last, ORANGE, False)
+        state = self.core.poll()
         for t in self.tabs:
-            t.show(*self.state)
+            t.show(*state)
 
     def restart_(self, _):
-        self.start()
-
-    @objc.python_method
-    def stop(self):
-        self.gen += 1
-        for p in self.procs:
-            p.terminate()
-        for p in self.procs:
-            try:  # uvicorn は開いた接続が閉じるまで終わらず、終了・再起動が固まるため打ち切る
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        self.procs, self.base = [], None
+        self.core.start()
 
     def applicationShouldTerminateAfterLastWindowClosed_(self, _):
         return True
 
     def applicationWillTerminate_(self, _):
-        self.stop()
+        self.core.stop()
 
 
 def main_menu():

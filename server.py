@@ -100,7 +100,8 @@ def edit_file(path: str, old: str, new: str) -> str:
 def run_command(command: str, timeout_sec: int = 120) -> str:
     """Run a shell command in the workspace root and return exit code and combined output (tail)."""
     try:
-        r = subprocess.run(command, shell=True, cwd=root(), capture_output=True, text=True, timeout=timeout_sec)
+        r = subprocess.run(command, shell=True, cwd=root(), capture_output=True, text=True, errors="replace",
+                           timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         return f"timeout after {timeout_sec}s"
     return f"exit {r.returncode}\n{(r.stdout + r.stderr)[-MAX_OUT:]}"
@@ -134,13 +135,12 @@ def asgi():
 
 
 if __name__ == "__main__":
-    import uvicorn
-    import threading, time
+    import sys, threading, uvicorn
 
-    def exit_with_parent(ppid=os.getppid()):
-        # app.py がどう終わっても（SIGTERM がイベントループで処理されない場合も）孤児としてコマンドを受け続けない
-        while os.getppid() == ppid:
-            time.sleep(2)
+    def exit_with_parent():
+        # 親（core.py）は stdin をパイプでつないでいる。親がどう終わってもパイプが閉じて EOF になるので、
+        # 孤児としてコマンドを受け続けない（Windows は親が死んでも getppid が変わらないためこの方式）
+        sys.stdin.read()
         os._exit(0)
 
     threading.Thread(target=exit_with_parent, daemon=True).start()
