@@ -64,6 +64,9 @@ class Core:
         self.procs.append(subprocess.Popen([sys.executable, str(HERE / "server.py")], env={**os.environ, "PORT": PORT},
                                            cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW))
+        if MAC:  # 放置中に Mac がスリープすると Gemini から届かなくなり、そのチャットは接続不可のまま戻らない。起動中はスリープさせない
+            # shortcut: macOS のアイドルスリープだけ防ぐ。蓋を閉じたスリープと Linux / Windows は未対応、必要になったら OS ごとに足す
+            self.procs.append(subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())]))
         if not TAILSCALE:
             self.stop()
             self.state = ("Tailscale が見つかりません。setup を実行してください", "error")

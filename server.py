@@ -207,7 +207,8 @@ def asgi():
                     what = "?"
                 with LOG.open("a") as f:
                     f.write(f"{time.strftime('%m-%d %H:%M:%S', time.localtime(t0))} tab {SLOT.get()} {what}"
-                            f" -> {status[0] or 'no response'} {time.time() - t0:.1f}s\n")
+                            f" -> {status[0] or 'no response'} {time.time() - t0:.1f}s"
+                            f" {scope['path'].replace(tok, '<token>')}\n")
             return
         await app(scope, receive, send)
 
