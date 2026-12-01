@@ -8,6 +8,8 @@ os.environ["SLOTS"] = str(pathlib.Path(tempfile.mkdtemp()) / "slots.json")
 pathlib.Path(os.environ["SLOTS"]).write_text(json.dumps(ROOTS))
 import server  # noqa: E402
 
+server.LOG = pathlib.Path(tempfile.mkdtemp()) / "requests.log"  # 本物のリクエスト記録を汚さない
+
 R1 = pathlib.Path(ROOTS["1"]).resolve()
 
 
@@ -41,6 +43,22 @@ class T(unittest.TestCase):
         self.assertIn("only1.txt", one)
         self.assertNotIn("only2.txt", one)
         self.assertIn("タブ 9", nine)
+
+    def test_long_command_returns_job_before_gemini_deadline(self):
+        server.WAIT = 1
+        self.assertEqual(server.run_command("echo hi"), "exit 0\nhi\n")
+        # バックグラウンドに残る子プロセスがあっても待たされない
+        self.assertTrue(server.run_command("sleep 30 & echo bg").startswith("exit 0\nbg"))
+        first = server.run_command("echo a; sleep 1.5; echo b")
+        self.assertTrue(first.startswith("still running (job "))
+        job = int(first.split("job ")[1].split(")")[0])
+        self.assertIn("a\n", first)
+        self.assertEqual(server.command_status(job), "exit 0\nb\n")
+        stuck = server.run_command("sleep 30")
+        job = int(stuck.split("job ")[1].split(")")[0])
+        self.assertTrue(server.command_status(job, kill=True).startswith("exit -9"))
+        with self.assertRaises(ToolError):
+            server.command_status(job)
 
 
 if __name__ == "__main__":

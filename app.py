@@ -163,7 +163,7 @@ class Bridge(AppKit.NSObject):
 
     @objc.python_method
     def setup(self):
-        self.core, self.tabs = Core(), []
+        self.core, self.tabs, self.quitting = Core(), [], False
         for slot in sorted(self.core.slots, key=int) or ["1"]:
             self.open_tab(slot)
         self.tabs[0].window.makeKeyAndOrderFront_(None)
@@ -192,7 +192,7 @@ class Bridge(AppKit.NSObject):
     @objc.python_method
     def close_tab(self, tab):
         self.tabs.remove(tab)
-        if self.tabs:  # 最後のタブ（= アプリ終了）は次回起動で復元するため残す
+        if self.tabs and not self.quitting:  # アプリ終了時（⌘Q は全タブを閉じる）と最後のタブは次回起動で復元するため残す
             self.core.slots.pop(tab.slot, None)
             self.core.save()
 
@@ -203,6 +203,10 @@ class Bridge(AppKit.NSObject):
 
     def restart_(self, _):
         self.core.start()
+
+    def applicationShouldTerminate_(self, _):
+        self.quitting = True
+        return AppKit.NSTerminateNow
 
     def applicationShouldTerminateAfterLastWindowClosed_(self, _):
         return True
